@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,7 @@ class _PreparedInput:
     retained_page_indices: list[int] | None = None
     broken_page_indices: list[int] | None = None
     source_properties: DocumentProperties | None = None
+    original_pdf: bytes | None = None
 
 
 class MinerUParser(DocumentParser):
@@ -82,11 +84,7 @@ class MinerUParser(DocumentParser):
         with translate_document_errors(native_input=prepared.file_suffix != "pdf"):
             middle_json, _ = self._run_analysis(prepared)
         if prepared.file_suffix == "pdf":
-            self._insert_broken_pages(
-                middle_json.pages,
-                prepared.retained_page_indices,
-                prepared.broken_page_indices,
-            )
+            self._finish_pdf(prepared, middle_json)
         return ParseResult(middle_json=middle_json)
 
     async def parse_async(
@@ -107,12 +105,15 @@ class MinerUParser(DocumentParser):
         with translate_document_errors(native_input=prepared.file_suffix != "pdf"):
             middle_json, _ = await self._arun_analysis(prepared)
         if prepared.file_suffix == "pdf":
-            self._insert_broken_pages(
-                middle_json.pages,
-                prepared.retained_page_indices,
-                prepared.broken_page_indices,
-            )
+            await run_sync(self._finish_pdf, prepared, middle_json)
         return ParseResult(middle_json=middle_json)
+
+    def _finish_pdf(self, prepared: _PreparedInput, middle: MiddleJson) -> None:
+        if prepared.original_pdf is not None:
+            from .pdf_evidence import _apply_pdf_evidence
+
+            _apply_pdf_evidence(prepared.original_pdf, middle)
+        self._insert_broken_pages(middle.pages, prepared.retained_page_indices, prepared.broken_page_indices)
 
     def _run_analysis(self, prepared: _PreparedInput) -> tuple[MiddleJson, ModelJson]:
         """将准备后的输入和实例连接配置传入同步分析入口。"""
@@ -210,6 +211,7 @@ class MinerUParser(DocumentParser):
             if source_suffix in IMAGE_EXTENSIONS
             else read_source_properties(file_bytes, cast(FileSuffix, suffix), resolved_source_context)
         )
+        original_pdf = file_bytes if source_suffix == "pdf" and os.getenv("MINERU_LOCAL_OCR_REPAIRS") == "1" else None
         file_bytes, retained_page_indices, broken_page_indices = self._maybe_adjust_pdf_bytes(
             file_bytes,
             suffix,
@@ -223,6 +225,7 @@ class MinerUParser(DocumentParser):
             retained_page_indices=retained_page_indices,
             broken_page_indices=broken_page_indices,
             source_properties=source_properties,
+            original_pdf=original_pdf,
         )
 
     def _maybe_adjust_pdf_bytes(

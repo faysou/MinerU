@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from collections import defaultdict
-from statistics import median
+import subprocess
 from typing import Any
 
 from docvortex.content import normalize_pdf_model_text
@@ -23,8 +23,6 @@ from .constants import (
 )
 from .model_inputs import _bbox_to_pixel_bbox
 
-_NUMBERED_HEADING = re.compile(r"^\s*(?P<number>[1-9][0-9]*(?:\s*\.\s*[1-9][0-9]*)*)(?P<period>\.)?\s+\S")
-_NUMBERED_STATEMENT = re.compile(r"^\s*(?:Remark|Definition|Lemma|Proposition|Theorem|Corollary)\s+[0-9]+\.\s+\S")
 _GREEK_INDEX = (
     r"(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|varkappa|lambda|mu|nu|xi|"
     r"pi|varpi|rho|varrho|sigma|varsigma|tau|upsilon|phi|varphi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)"
@@ -140,7 +138,7 @@ def _is_valid_pdf_text_block(block: dict[str, Any]) -> bool:
     return _has_valid_pdf_text_lines(block.get("lines")) or _is_valid_pdf_text_bbox(block.get("bbox"))
 
 
-def _natural_language_spans(content: str, *, repair_ocr: bool = False) -> list[dict[str, Any]]:
+def _natural_language_spans(content: str) -> list[dict[str, Any]]:
     """把 PDF 自然语言字符串及圆括号公式定界符直接转换为 Span。"""
     # 偶数个前导反斜杠属于内容，后面的奇数位反斜杠才可作为模型公式定界符。
     pattern = re.compile(r"(?<!\\)(?:\\\\)*(?P<delimiter>\\[()])")
@@ -155,8 +153,7 @@ def _natural_language_spans(content: str, *, repair_ocr: bool = False) -> list[d
         if opening is None:
             continue
         append_text_span(spans, content[cursor : opening[0]])
-        latex = content[opening[1] : match.start("delimiter")]
-        append_equation_span(spans, _group_nested_subscripts(latex) if repair_ocr else latex)
+        append_equation_span(spans, content[opening[1] : match.start("delimiter")])
         cursor = match.end()
         opening = None
     append_text_span(spans, content[cursor:])
@@ -165,7 +162,6 @@ def _natural_language_spans(content: str, *, repair_ocr: bool = False) -> list[d
 
 def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
     """清理 PDF 元数据和公式，修复缺失行框，仅过滤空正文或完全缺少可用几何的文本块。"""
-    repair_ocr = os.getenv("MINERU_LOCAL_OCR_REPAIRS") == "1"
     for page_idx, page_model_list in enumerate(model_list):
         for block_idx, block in enumerate(page_model_list):
             raw_type = block.get("type")
@@ -178,8 +174,7 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
                         equation_content = equation_content[2:]
                     if equation_content.endswith("\\]"):
                         equation_content = equation_content[:-2]
-                    latex = equation_content.strip()
-                    block["content"] = _repair_display_math(_group_nested_subscripts(latex)) if repair_ocr else latex
+                    block["content"] = equation_content.strip()
             elif raw_type == _VLM_UNCLASSIFIED_TITLE_TYPE:
                 raise ValueError(f"Unclassified PDF title block: page_idx={page_idx}, block_idx={block_idx}")
             block.pop("angle", None)
@@ -187,21 +182,13 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
             block.pop("merge_prev", None)
             content = block.get("content")
             if isinstance(content, list):
-                if repair_ocr:
-                    for span in content:
-                        if (
-                            isinstance(span, dict)
-                            and span.get("type") == "equation_inline"
-                            and isinstance(span.get("content"), str)
-                        ):
-                            span["content"] = _group_nested_subscripts(span["content"])
                 continue
             if not isinstance(content, str):
                 continue
             if block.get("type") in NATURAL_LANGUAGE_CONTENT_BLOCK_TYPES:
-                block["content"] = _natural_language_spans(content, repair_ocr=repair_ocr)
+                block["content"] = _natural_language_spans(content)
             elif block.get("type") == BlockType.CODE:
-                spans = _natural_language_spans(content, repair_ocr=repair_ocr)
+                spans = _natural_language_spans(content)
                 if any(span.get("type") == "equation_inline" for span in spans):
                     block["type"] = RAW_ALGORITHM
                     block["content"] = spans
@@ -230,83 +217,61 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
             )
     # 统一在回填、Span 构造及宿主元数据清理完成后调用共享实现。
     normalize_pdf_model_text(model_list)
-    if repair_ocr:
-        _classify_numbered_headings(model_list)
-        _level_numbered_headings(model_list)
+    if os.getenv("MINERU_LOCAL_OCR_REPAIRS") == "1" and (katex := os.getenv("MINERU_LOCAL_OCR_KATEX")):
+        _repair_pdf_formulas(model_list, katex)
 
 
-def _classify_numbered_headings(model_list: list[list[dict[str, Any]]]) -> None:
-    headings: dict[tuple[str, ...], list[tuple[int, BBox]]] = defaultdict(list)
-    candidates: list[tuple[dict[str, Any], tuple[str, ...], int, BBox]] = []
-    statements: list[tuple[dict[str, Any], float]] = []
-    heading_heights = []
+def _repair_pdf_formulas(model_list: list[list[dict[str, Any]]], katex: str) -> None:
+    candidates = []
     for page in model_list:
         for block in page:
-            kind = block.get("type")
-            if kind not in {BlockType.TEXT, BlockType.PARAGRAPH_TITLE} or not _is_valid_pdf_text_bbox(block.get("bbox")):
-                continue
-            bbox = block["bbox"]
-            text = _block_plain_text(block).rstrip()
-            height = bbox[3] - bbox[1]
-            if kind == BlockType.PARAGRAPH_TITLE and _NUMBERED_STATEMENT.match(text) and text.endswith((".", ":")):
-                statements.append((block, height))
-                continue
-            match = _NUMBERED_HEADING.match(text)
-            if match is None:
-                continue
-            number = tuple(part.strip() for part in match["number"].split("."))
-            if len(number[-1]) > 4:
-                continue
-            sibling_number = int(number[-1])
-            if kind == BlockType.PARAGRAPH_TITLE:
-                headings[number[:-1]].append((sibling_number, bbox))
-                heading_heights.append(height)
-            elif len(number) > 1 and match["period"] and not text.endswith((".", "!", "?", ":")):
-                candidates.append((block, number[:-1], sibling_number, bbox))
-
-    if statements and heading_heights:
-        typical_heading_height = median(heading_heights)
-        for block, height in statements:
-            if height > 1.5 * typical_heading_height and block.get("level") in (None, 2):
-                block["type"] = BlockType.TEXT
-                block.pop("level", None)
-
-    for block, parent, sibling_number, bbox in candidates:
-        height = bbox[3] - bbox[1]
-        if any(
-            abs(sibling_number - number) == 1
-            and abs(bbox[0] - sibling[0]) <= 0.02
-            and 0.7 * (sibling[3] - sibling[1]) <= height <= 1.3 * (sibling[3] - sibling[1])
-            for number, sibling in headings[parent]
-        ):
-            block["type"] = BlockType.PARAGRAPH_TITLE
+            content = block.get("content")
+            if block.get("type") == BlockType.EQUATION and isinstance(content, str):
+                repaired = _repair_display_math(_group_nested_subscripts(content))
+                if repaired != content:
+                    candidates.append((block, content, repaired, True))
+            elif isinstance(content, list):
+                for span in content:
+                    if not isinstance(span, dict) or span.get("type") != "equation_inline":
+                        continue
+                    latex = span.get("content")
+                    if isinstance(latex, str) and (repaired := _group_nested_subscripts(latex)) != latex:
+                        candidates.append((span, latex, repaired, False))
+    if not candidates:
+        return
+    checks = [(before, after, display) for _, before, after, display in candidates]
+    for (target, _, after, _), accepted in zip(candidates, _check_formula_repairs(checks, katex), strict=True):
+        if accepted:
+            target["content"] = after
 
 
-def _level_numbered_headings(model_list: list[list[dict[str, Any]]]) -> None:
-    numbered_headings = []
-    parents = set()
-    for page in model_list:
-        for block in page:
-            if block.get("type") != BlockType.PARAGRAPH_TITLE:
-                continue
-            if match := _NUMBERED_HEADING.match(_block_plain_text(block)):
-                number = tuple(part.strip() for part in match["number"].split("."))
-                parents.add(number)
-                numbered_headings.append((block, number, bool(match["period"])))
-
-    for block, number, ends_in_period in numbered_headings:
-        if len(number) < 2 or block.get("level") not in (None, 2):
-            continue
-        # A dotted number without a closing period can also be a decimal
-        if ends_in_period or number[:-1] in parents:
-            block["level"] = min(len(number) + 1, 6)
-
-
-def _block_plain_text(block: dict[str, Any]) -> str:
-    content = block.get("content")
-    if not isinstance(content, list):
-        return content if isinstance(content, str) else ""
-    return inline_span_plain_text(span for span in content if isinstance(span, dict))
+def _check_formula_repairs(checks: list[tuple[str, str, bool]], katex: str) -> list[bool]:
+    script = r"""
+const katex = require(process.argv[1]);
+const fs = require('node:fs');
+const checks = JSON.parse(fs.readFileSync(0, 'utf8'));
+function error(latex, displayMode) {
+    try {
+        katex.renderToString(latex, {displayMode, throwOnError: true, strict: 'ignore'});
+        return '';
+    } catch (e) {
+        return e.message;
+    }
+}
+process.stdout.write(JSON.stringify(checks.map(([before, after, display]) =>
+    /Double subscript|in text mode/.test(error(before, display)) && !error(after, display)
+)));
+"""
+    try:
+        result = subprocess.run(
+            ["node", "-e", script, katex], input=json.dumps(checks), text=True, capture_output=True, check=True, timeout=15
+        )
+        accepted = json.loads(result.stdout)
+        if isinstance(accepted, list) and len(accepted) == len(checks) and all(type(value) is bool for value in accepted):
+            return accepted
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning("Could not verify local OCR formula repairs: {}", exc)
+    return [False] * len(checks)
 
 
 def _group_nested_subscripts(latex: str) -> str:

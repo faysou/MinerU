@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from statistics import median
@@ -139,7 +140,7 @@ def _is_valid_pdf_text_block(block: dict[str, Any]) -> bool:
     return _has_valid_pdf_text_lines(block.get("lines")) or _is_valid_pdf_text_bbox(block.get("bbox"))
 
 
-def _natural_language_spans(content: str) -> list[dict[str, Any]]:
+def _natural_language_spans(content: str, *, repair_ocr: bool = False) -> list[dict[str, Any]]:
     """把 PDF 自然语言字符串及圆括号公式定界符直接转换为 Span。"""
     # 偶数个前导反斜杠属于内容，后面的奇数位反斜杠才可作为模型公式定界符。
     pattern = re.compile(r"(?<!\\)(?:\\\\)*(?P<delimiter>\\[()])")
@@ -154,7 +155,8 @@ def _natural_language_spans(content: str) -> list[dict[str, Any]]:
         if opening is None:
             continue
         append_text_span(spans, content[cursor : opening[0]])
-        append_equation_span(spans, _group_nested_subscripts(content[opening[1] : match.start("delimiter")]))
+        latex = content[opening[1] : match.start("delimiter")]
+        append_equation_span(spans, _group_nested_subscripts(latex) if repair_ocr else latex)
         cursor = match.end()
         opening = None
     append_text_span(spans, content[cursor:])
@@ -163,6 +165,7 @@ def _natural_language_spans(content: str) -> list[dict[str, Any]]:
 
 def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
     """清理 PDF 元数据和公式，修复缺失行框，仅过滤空正文或完全缺少可用几何的文本块。"""
+    repair_ocr = os.getenv("MINERU_LOCAL_OCR_REPAIRS") == "1"
     for page_idx, page_model_list in enumerate(model_list):
         for block_idx, block in enumerate(page_model_list):
             raw_type = block.get("type")
@@ -175,7 +178,8 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
                         equation_content = equation_content[2:]
                     if equation_content.endswith("\\]"):
                         equation_content = equation_content[:-2]
-                    block["content"] = _repair_display_math(_group_nested_subscripts(equation_content.strip()))
+                    latex = equation_content.strip()
+                    block["content"] = _repair_display_math(_group_nested_subscripts(latex)) if repair_ocr else latex
             elif raw_type == _VLM_UNCLASSIFIED_TITLE_TYPE:
                 raise ValueError(f"Unclassified PDF title block: page_idx={page_idx}, block_idx={block_idx}")
             block.pop("angle", None)
@@ -183,20 +187,21 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
             block.pop("merge_prev", None)
             content = block.get("content")
             if isinstance(content, list):
-                for span in content:
-                    if (
-                        isinstance(span, dict)
-                        and span.get("type") == "equation_inline"
-                        and isinstance(span.get("content"), str)
-                    ):
-                        span["content"] = _group_nested_subscripts(span["content"])
+                if repair_ocr:
+                    for span in content:
+                        if (
+                            isinstance(span, dict)
+                            and span.get("type") == "equation_inline"
+                            and isinstance(span.get("content"), str)
+                        ):
+                            span["content"] = _group_nested_subscripts(span["content"])
                 continue
             if not isinstance(content, str):
                 continue
             if block.get("type") in NATURAL_LANGUAGE_CONTENT_BLOCK_TYPES:
-                block["content"] = _natural_language_spans(content)
+                block["content"] = _natural_language_spans(content, repair_ocr=repair_ocr)
             elif block.get("type") == BlockType.CODE:
-                spans = _natural_language_spans(content)
+                spans = _natural_language_spans(content, repair_ocr=repair_ocr)
                 if any(span.get("type") == "equation_inline" for span in spans):
                     block["type"] = RAW_ALGORITHM
                     block["content"] = spans
@@ -225,8 +230,9 @@ def _normalize_pdf_model_list(model_list: list[list[dict[str, Any]]]) -> None:
             )
     # 统一在回填、Span 构造及宿主元数据清理完成后调用共享实现。
     normalize_pdf_model_text(model_list)
-    _classify_numbered_headings(model_list)
-    _level_numbered_headings(model_list)
+    if repair_ocr:
+        _classify_numbered_headings(model_list)
+        _level_numbered_headings(model_list)
 
 
 def _classify_numbered_headings(model_list: list[list[dict[str, Any]]]) -> None:

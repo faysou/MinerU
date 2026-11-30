@@ -15,7 +15,8 @@ from mineru.render import render_markdown
 from mineru.types import RAW_CAPTION, RAW_FOOTNOTE, RAW_PHONETIC, BlockType, ModelJson
 
 
-def test_normalization_renders_numbered_heading_depth_across_pages() -> None:
+def test_normalization_renders_numbered_heading_depth_across_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINERU_LOCAL_OCR_REPAIRS", "1")
     bbox = [0.1, 0.2, 0.8, 0.4]
     styled_heading = [{"type": "text", "content": "2.1.1.", "styles": ["bold"]}, {"type": "text", "content": " Details"}]
     pages = [
@@ -46,7 +47,8 @@ def test_normalization_renders_numbered_heading_depth_across_pages() -> None:
     )
 
 
-def test_normalization_recovers_standalone_sections_and_demotes_inline_statements() -> None:
+def test_normalization_recovers_standalone_sections_and_demotes_inline_statements(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINERU_LOCAL_OCR_REPAIRS", "1")
     heading_bbox = [0.12, 0.1, 0.75, 0.116]
     paragraph_bbox = [0.12, 0.2, 0.87, 0.233]
     pages = [
@@ -95,7 +97,8 @@ def test_normalization_recovers_standalone_sections_and_demotes_inline_statement
         (r"\texttt{a\_\rho\_2} + x_i^2", r"\texttt{a\_\rho\_2} + x_i^2"),
     ],
 )
-def test_normalization_groups_ocr_nested_subscripts(formula: str, expected: str) -> None:
+def test_normalization_groups_ocr_nested_subscripts(formula: str, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINERU_LOCAL_OCR_REPAIRS", "1")
     bbox = [0.1, 0.2, 0.8, 0.4]
     spans = [{"type": "equation_inline", "content": formula}]
     page = [
@@ -128,12 +131,37 @@ def test_normalization_groups_ocr_nested_subscripts(formula: str, expected: str)
         (r"\text{unclosed x_{1}", r"\text{unclosed x_{1}"),
     ],
 )
-def test_normalization_repairs_math_inside_display_text(formula: str, expected: str) -> None:
+def test_normalization_repairs_math_inside_display_text(formula: str, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINERU_LOCAL_OCR_REPAIRS", "1")
     block = {"type": BlockType.EQUATION, "bbox": [0.1, 0.2, 0.8, 0.4], "content": rf"\[{formula}\]"}
 
     normalization._normalize_pdf_model_list([[block]])
 
     assert block["content"] == expected
+
+
+def test_normalization_leaves_ocr_repairs_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINERU_LOCAL_OCR_REPAIRS", raising=False)
+    bbox = [0.1, 0.2, 0.8, 0.4]
+    inline = r"x_\rho_2"
+    display = r"\text{given \mathcal{C}_{1}}"
+    page = [
+        {"type": BlockType.TEXT, "bbox": bbox, "content": rf"\({inline}\)"},
+        {"type": BlockType.TEXT, "bbox": bbox, "content": [{"type": "equation_inline", "content": inline}]},
+        {"type": BlockType.EQUATION, "bbox": bbox, "content": rf"\[{display}\]"},
+        {"type": BlockType.PARAGRAPH_TITLE, "bbox": bbox, "content": "2.1. Overview", "level": 2},
+    ]
+
+    normalization._normalize_pdf_model_list([page])
+
+    expected_inline = [{"type": "equation_inline", "content": inline}]
+    assert [block["content"] for block in page] == [
+        expected_inline,
+        expected_inline,
+        display,
+        [{"type": "text", "content": "2.1. Overview"}],
+    ]
+    assert page[-1]["level"] == 2
 
 
 @pytest.mark.parametrize(
